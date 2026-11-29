@@ -19,8 +19,8 @@
 /* Shared scalar softpluses for GELU / SiLU. */
 #define BVN_LOG2E 1.4426950408889634f   /* kept for kernel parity */
 
-static const char *kBVMLVersion = "BVML 0.2.0 (host reference)";
-static const char *kBVNVersion = "BVN 0.2.0 (host reference)";
+static const char *kBVMLVersion = "BVML 0.2.1 (host reference)";
+static const char *kBVNVersion = "BVN 0.2.1 (host reference)";
 
 /* ─── BVML ─────────────────────────────────────────────────────────────── */
 
@@ -49,8 +49,10 @@ const char *bvml_version(void)
 int bvml_saxpy(struct bvml_context *ctx, float a, const float *x,
                const float *y, float *out, size_t n)
 {
-    if (!ctx || !x || !y || !out || n == 0)
+    if (!ctx || !x || !y || !out)
         return -1;
+    if (n == 0)
+        return 0;
     for (size_t i = 0; i < n; i++)
         out[i] = a * x[i] + y[i];
     return 0;
@@ -59,8 +61,12 @@ int bvml_saxpy(struct bvml_context *ctx, float a, const float *x,
 int bvml_dot(struct bvml_context *ctx, const float *x, const float *y,
              float *out, size_t n)
 {
-    if (!ctx || !x || !y || !out || n == 0)
+    if (!ctx || !x || !y || !out)
         return -1;
+    if (n == 0) {
+        *out = 0.0f;
+        return 0;
+    }
     float acc = 0.0f;
     for (size_t i = 0; i < n; i++)
         acc += x[i] * y[i];
@@ -114,8 +120,10 @@ const char *bvn_version(void)
 
 int bvn_relu(struct bvn_context *ctx, const float *x, float *out, size_t n)
 {
-    if (!ctx || !x || !out || n == 0)
+    if (!ctx || !x || !out)
         return -1;
+    if (n == 0)
+        return 0;
     for (size_t i = 0; i < n; i++)
         out[i] = x[i] > 0.0f ? x[i] : 0.0f;
     return 0;
@@ -124,8 +132,10 @@ int bvn_relu(struct bvn_context *ctx, const float *x, float *out, size_t n)
 int bvn_affine(struct bvn_context *ctx, float scale, float bias,
                const float *x, float *out, size_t n)
 {
-    if (!ctx || !x || !out || n == 0)
+    if (!ctx || !x || !out)
         return -1;
+    if (n == 0)
+        return 0;
     for (size_t i = 0; i < n; i++)
         out[i] = scale * x[i] + bias;
     return 0;
@@ -133,8 +143,10 @@ int bvn_affine(struct bvn_context *ctx, float scale, float bias,
 
 int bvn_softmax(struct bvn_context *ctx, const float *x, float *out, size_t n)
 {
-    if (!ctx || !x || !out || n == 0)
+    if (!ctx || !x || !out)
         return -1;
+    if (n == 0)
+        return 0;
 
     float m = x[0];
     for (size_t i = 1; i < n; i++)
@@ -157,8 +169,10 @@ int bvn_softmax(struct bvn_context *ctx, const float *x, float *out, size_t n)
 static int sigm(const struct bvn_context *ctx, float c,
                 const float *x, float *out, size_t n)
 {
-    if (!ctx || !x || !out || n == 0)
+    if (!ctx || !x || !out)
         return -1;
+    if (n == 0)
+        return 0;
     for (size_t i = 0; i < n; i++) {
         double e = exp2((double)(-x[i] * c * BVN_LOG2E));
         out[i] = (float)((double)x[i] / (1.0 + e));
