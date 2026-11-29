@@ -1,22 +1,40 @@
 ; bvml_saxpy — out[i] = a*x[i] + y[i]
 ; args: S16=xbase S17=ybase S18=outbase S19=a(float bits)
 ;       S20=count S21=step(4) S22=one(1)
+; Lane-partitioned grid stride: lane L owns indices L, L+32, L+64, ...
+; The trip count ceil(count/32) is warp-uniform, so the shared PC stays
+; converged; P1 predicates the body on "this lane still has a live index".
+; Lane id comes from S1 (seeded by bvrt_launch), doubled twice to a byte step
+; after the proven test_bradlib.c pattern — no LANE_ID needed.
 .kernel saxpy
-    MOV S23, S16
-    MOV S24, S17
-    MOV S25, S18
-    MOV S26, S20
+    WARP_SZ S33                 ; 32
+    ISUB S34, S33, S22          ; 31 — shift amount + rounding bias
+    IADD S35, S20, S34          ; count + 31
+    IDIV S35, S35, S33          ; ceil(count / 32)
+    MOV S36, S35                ; warp-uniform countdown
+    IADD S42, S33, S33          ; 64
+    IADD S42, S42, S42          ; 128-byte grid stride
+    IADD S32, S1, S1            ; lane*2
+    IADD S32, S32, S32          ; lane*4 = byte offset of element L
+    IADD S39, S16, S32          ; &x[L]
+    IADD S40, S17, S32          ; &y[L]
+    IADD S41, S18, S32          ; &out[L]
+    MOV S37, S1                 ; index = L
 loop:
-    LOAD S1, S23, 0
-    LOAD S2, S24, 0
-    MUL S3, S19, S1
-    ADD S3, S3, S2
-    STORE S25, S3, 0
-    IADD S23, S23, S21
-    IADD S24, S24, S21
-    IADD S25, S25, S21
-    ISUB S26, S26, S22
-    CMP P0, S26, S0
+    ISUB S38, S37, S20          ; index - count (wraps when index >= count)
+    SHR S38, S38, S34           ; sign bit: 1 iff index < count
+    CMP P1, S38, S22            ; one(1) — no NE in bradc, test EQ on the sign
+    LOAD@P1 S43, S39, 0
+    LOAD@P1 S44, S40, 0
+    MUL@P1 S45, S19, S43
+    ADD@P1 S45, S45, S44
+    STORE@P1 S41, S45, 0
+    IADD S39, S39, S42
+    IADD S40, S40, S42
+    IADD S41, S41, S42
+    IADD S37, S37, S33          ; index += 32
+    ISUB S36, S36, S22          ; --countdown
+    CMP P0, S36, S0
     BR_COND@P0 done
     BR loop
 done:

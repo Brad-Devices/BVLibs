@@ -1,27 +1,156 @@
-; bvml_gemm — C[r][c] = alpha * sum_over_k(A[r][k]*B[k][c]) + beta*C[r][c]
-; Per-element launch (row-major A[M,K], B[K,N], C[M,N]).
+; bvml_gemm — C[r][c] = alpha * sum_k(A[r][k]*B[k][c]) + beta*C[r][c]
+;
+; Lane-partitioned GEMM: ONE launch still computes ONE output element, but
+; the 32 lanes of the warp now share its K reduction instead of all doing
+; the same serial reduction in lane 0's registers.  Lane L owns
+;     k = L, L+WARP_SZ, L+2*WARP_SZ, ...
+; so the dot product is at most ceil(K/32) MACs per lane.  The per-lane
+; partials are published to a scratch slot and folded with an ascending
+; butterfly (strides 1,2,4,8,16) so lane 0 ends with the full sum.
+;
+; No host change: the launch count (M*N) and the S16..S24 argument contract
+; are byte-for-byte unchanged.  Predication is warp-safe: the only branches
+; use uniform counters (trips / 32), so shared-PC BR_COND is never decided
+; by a divergent lane.
+;
+; Scratch contract: 32 x 4-byte slots (128 bytes) at S25, a host-provided
+; offset reserved just past C.  All 32 slots are written before any is
+; read, so a launch never inherits stale data from the previous one.
+; Collapsing the M*N launches into one warp-per-output launch is a later step.
+;
 ; args: S16=Arow S17=Bcol S18=outptr S19=count(K) S20=stepA(4)
 ;       S21=stepB(N*4) S22=one(1) S23=alpha(bits) S24=beta(bits)
+;       S25=scratch base (128-byte lane-partial window, host-reserved)
 .kernel gemm
-    MOV S1, S0
-    MOV S2, S16
-    MOV S3, S17
-    MOV S4, S19
-gloop:
-    CMP P0, S4, S0
-    BR_COND@P0 gdone
-    LOAD S5, S2, 0
-    LOAD S6, S3, 0
-    MAD S1, S5, S6
-    IADD S2, S2, S20
-    IADD S3, S3, S21
-    ISUB S4, S4, S22
-    BR gloop
-gdone:
-    MUL S1, S1, S23
-    LOAD S7, S18, 0
-    MUL S10, S24, S7
-    ADD S1, S1, S10
-    STORE S18, S1, 0
+    ; ── lane identity ──
+    LANE_ID S60                     ; S60 = lane index 0..31
+    WARP_SZ S26                     ; S26 = 32
+
+    ; ── small integer constants (ADDi would add as FLOAT — build with int ops) ──
+    IADD S27, S22, S22              ; 2
+    IADD S28, S27, S22              ; 3
+    IADD S29, S20, S20              ; 8
+    IADD S30, S29, S29              ; 16
+    ISUB S31, S26, S22              ; 31
+    IADD S33, S30, S27              ; 18
+    IADD S33, S33, S22              ; 19
+    MOV  S32, S25                   ; scratch base from host (10th arg)
+
+    ; ── per-lane K work predicate, uniform trip count ──
+    ; d = (K-1) - lane, decremented by 32 each pass.  Its sign bit is 0
+    ; exactly while this lane still owns a k < K on this pass.  Using the
+    ; sign bit avoids a "<" CMP — bradc only emits EQ comparisons.
+    ISUB S33, S19, S22              ; K - 1
+    ISUB S33, S33, S60              ; d = K-1-lane
+    IADD S34, S19, S31              ; K + 31
+    IDIV S35, S34, S26              ; trips = ceil(K/32), warp-uniform
+
+    ; ── per-lane A/B pointers (initial k = lane) ──
+    IMUL S36, S60, S20              ; lane*4  (also the scratch slot offset)
+    IADD S37, S16, S36              ; A pointer
+    IMUL S38, S60, S21              ; lane*N*4
+    IADD S39, S17, S38              ; B pointer
+    IMUL S40, S26, S20              ; 32*stepA = 128
+    IMUL S41, S26, S21              ; 32*stepB
+
+    MOV  S42, S0                    ; partial = 0.0f
+
+    CMP  P0, S35, S0
+    BR_COND@P0 kdone                ; K = 0 → no K work at all
+kloop:
+    SHR  S43, S33, S31              ; sign bit of d (shift by 31)
+    CMP  P1, S43, S0                ; P1 = (d >= 0) → lane owns a k this pass
+    LOAD@P1 S44, S37, 0             ; A[r][k]
+    LOAD@P1 S45, S39, 0             ; B[k][c]
+    MAD@P1 S42, S44, S45            ; partial += a*b
+    IADD S37, S37, S40              ; advance both pointers by 32 elements
+    IADD S39, S39, S41
+    ISUB S33, S33, S26              ; d -= 32
+    ISUB S35, S35, S22
+    CMP  P0, S35, S0
+    BR_COND@P0 kdone
+    BR   kloop
+kdone:
+    ; ── publish each lane's partial to its own scratch slot ──
+    IADD S46, S32, S36              ; scratch + lane*4
+    STORE S46, S42, 0
+    BAR                             ; warp-wide publication (no-op in BVRT)
+
+    ; ── ascending butterfly: strides 1,2,4,8,16 ──
+    ; P1 = (bit b of lane == 0).  Only those lanes read their partner's
+    ; published slot, add it, and write the updated slot back.  Upper lanes
+    ; leave their slot untouched — it already holds their current partial.
+    MOV  S53, S0                    ; shift = 0
+    MOV  S54, S22                   ; stride = 1
+    SHR  S43, S60, S53
+    AND  S43, S43, S22
+    CMP  P1, S43, S0
+    IADD S47, S60, S54
+    IMUL S48, S47, S20
+    IADD S49, S32, S48
+    LOAD@P1 S50, S49, 0
+    ADD@P1 S42, S42, S50
+    STORE@P1 S46, S42, 0
+
+    MOV  S53, S22                   ; shift = 1
+    MOV  S54, S27                   ; stride = 2
+    SHR  S43, S60, S53
+    AND  S43, S43, S22
+    CMP  P1, S43, S0
+    IADD S47, S60, S54
+    IMUL S48, S47, S20
+    IADD S49, S32, S48
+    LOAD@P1 S50, S49, 0
+    ADD@P1 S42, S42, S50
+    STORE@P1 S46, S42, 0
+
+    MOV  S53, S27                   ; shift = 2
+    MOV  S54, S20                   ; stride = 4
+    SHR  S43, S60, S53
+    AND  S43, S43, S22
+    CMP  P1, S43, S0
+    IADD S47, S60, S54
+    IMUL S48, S47, S20
+    IADD S49, S32, S48
+    LOAD@P1 S50, S49, 0
+    ADD@P1 S42, S42, S50
+    STORE@P1 S46, S42, 0
+
+    MOV  S53, S28                   ; shift = 3
+    MOV  S54, S29                   ; stride = 8
+    SHR  S43, S60, S53
+    AND  S43, S43, S22
+    CMP  P1, S43, S0
+    IADD S47, S60, S54
+    IMUL S48, S47, S20
+    IADD S49, S32, S48
+    LOAD@P1 S50, S49, 0
+    ADD@P1 S42, S42, S50
+    STORE@P1 S46, S42, 0
+
+    MOV  S53, S20                   ; shift = 4
+    MOV  S54, S30                   ; stride = 16
+    SHR  S43, S60, S53
+    AND  S43, S43, S22
+    CMP  P1, S43, S0
+    IADD S47, S60, S54
+    IMUL S48, S47, S20
+    IADD S49, S32, S48
+    LOAD@P1 S50, S49, 0
+    ADD@P1 S42, S42, S50
+    STORE@P1 S46, S42, 0
+
+    ; ── C = alpha*sum + beta*C ──
+    ; Only lane 0 owns the full warp sum; the other lanes carry partials.
+    ; The final STORE MUST be lane-0-predicated — an unpredicated store
+    ; writes S18 from all 32 lanes and the highest lane would clobber the
+    ; result with its own partial (the old kernel hid this because every
+    ; lane redundantly held the whole sum).
+    MUL  S42, S42, S23
+    LOAD S51, S18, 0
+    MUL  S52, S24, S51
+    ADD  S42, S42, S52
+    CMP  P0, S60, S0                ; P0 = (lane == 0)
+    STORE@P0 S18, S42, 0
     EXIT
 .end

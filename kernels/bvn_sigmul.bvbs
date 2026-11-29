@@ -2,22 +2,38 @@
 ; Swish family: c = -1.702*log2(e) gives GELU (sigmoid approx);
 ; c = -log2(e) gives SiLU.  exp(-z) is computed as exp2(-z*log2e).
 ; args: S16=xbase S17=outbase S18=count S19=step(4) S20=one(1) S21=c
+; Lane-partitioned grid stride: lane L owns indices L, L+32, L+64, ...
+; The trip count ceil(count/32) is warp-uniform; P1 masks the tail lanes.
+; Lane id comes from S1, doubled twice into a byte step (test_bradlib.c idiom).
 .kernel sigmul
-    MOV S22, S16
-    MOV S23, S17
-    MOV S24, S18
+    WARP_SZ S33                 ; 32
+    ISUB S34, S33, S20          ; 31
+    IADD S35, S18, S34          ; count + 31
+    IDIV S35, S35, S33          ; ceil(count / 32)
+    MOV S36, S35                ; warp-uniform countdown
+    IADD S41, S33, S33          ; 64
+    IADD S41, S41, S41          ; 128-byte grid stride
+    IADD S32, S1, S1            ; lane*2
+    IADD S32, S32, S32          ; lane*4
+    IADD S39, S16, S32          ; &x[L]
+    IADD S40, S17, S32          ; &out[L]
+    MOV S37, S1                 ; index = L
 gloop:
-    LOAD S1, S22, 0
-    MUL S2, S1, S21
-    EXP2 S2, S2
-    ADDi S3, S2, 1
-    RCP S3, S3
-    MUL S3, S3, S1
-    STORE S23, S3, 0
-    IADD S22, S22, S19
-    IADD S23, S23, S19
-    ISUB S24, S24, S20
-    CMP P0, S24, S0
+    ISUB S38, S37, S18          ; index - count (wraps at the tail)
+    SHR S38, S38, S34           ; 1 iff index < count
+    CMP P1, S38, S20            ; EQ against one(1) — no NE in bradc
+    LOAD@P1 S42, S39, 0
+    MUL@P1 S43, S42, S21
+    EXP2@P1 S43, S43
+    ADDi@P1 S44, S43, 1
+    RCP@P1 S44, S44
+    MUL@P1 S44, S44, S42
+    STORE@P1 S40, S44, 0
+    IADD S39, S39, S41
+    IADD S40, S40, S41
+    IADD S37, S37, S33
+    ISUB S36, S36, S20
+    CMP P0, S36, S0
     BR_COND@P0 gdone
     BR gloop
 gdone:

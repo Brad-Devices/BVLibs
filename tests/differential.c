@@ -97,6 +97,46 @@ int main(void)
     printf("null_relu %d\n", bvn_relu(NULL, x, out, N));
     printf("null_softmax %d\n", bvn_softmax(NULL, x, out, N));
 
+    /* Lane-partitioned reductions stage 32 private partials past the
+     * n-wide output.  A context sized to the reservation must work; this
+     * probe caught a real OOB trap during integration. */
+    float tx[100], ty[100], big[100];
+    for (size_t i = 0; i < 100; i++) {
+        tx[i] = (float)(i + 1);
+        ty[i] = 2.0f * (float)(i + 1);
+    }
+    struct bvml_context *tm = bvml_open(1328); /* 800 output + 400 data + 128 scratch */
+    struct bvn_context *tb = bvn_open(928);    /* 400 output + 400 data + 128 scratch */
+    printf("open_tight %d\n", tm && tb ? 0 : 1);
+    if (tm) {
+        float d100 = 0.0f;
+        printf("rc_dot_tight %d\n", bvml_dot(tm, tx, ty, &d100, 100));
+        emit("dot_tight", d100);
+        bvml_close(tm);
+    }
+    if (tb) {
+        printf("rc_softmax_tight %d\n", bvn_softmax(tb, tx, big, 100));
+        for (size_t i = 0; i < 8; i++)
+            emit_at("softmax_tight", i, big[i]);
+        bvn_close(tb);
+    }
+
+    /* GEMM's butterfly also needs a reserved window (240 bytes for 2x3x4). */
+    struct bvml_context *tg = bvml_open(240);
+    printf("open_gemm_tight %d\n", tg ? 0 : 1);
+    if (tg) {
+        float ga[8] = { 1.0f, 2.0f, 3.0f, 4.0f, -1.0f, 0.5f, 2.0f, -3.0f };
+        float gb[12] = { 2.0f, -1.0f, 0.5f, 1.0f,
+                         0.0f, 3.0f, -2.0f, 4.0f,
+                         1.0f, 1.0f, -0.5f, 2.0f };
+        float gc[6] = { 0.5f, -0.5f, 1.0f, 0.0f, 2.0f, -1.0f };
+        printf("rc_gemm_tight %d\n",
+               bvml_gemm(tg, 0.75f, ga, gb, 0.5f, gc, 2, 3, 4));
+        for (size_t i = 0; i < 6; i++)
+            emit_at("gemm_tight", i, gc[i]);
+        bvml_close(tg);
+    }
+
     bvml_close(m);
     bvn_close(b);
     return 0;

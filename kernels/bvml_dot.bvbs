@@ -1,22 +1,92 @@
 ; bvml_dot — out[0] = sum(x[i]*y[i])
-; args: S16=xbase S17=ybase S18=outbase S19=count
-;       S20=step(4) S21=one(1)
+; args: S16=xbase S17=ybase S18=outbase S19=count S20=step(4) S21=one(1)
+;
+; Lane-partitioned rewrite.  The warp has ONE PC (BVRT models SIMT with
+; warp-uniform control flow), so loops are uniform and lane work is gated
+; by a predicate instead of by divergent branching.  Lane l takes indices
+; l, l+32, l+64, ...; the warp-uniform iteration count is ceil(count/32).
+;
+; There is no whole-warp reduction opcode: VREDUCE folds 16 lanes *within
+; one vector register per warp lane*, not across the 32 warp lanes.  So each
+; lane stages its private partial sum into a distinct SPMP word at
+; scratch + 4*lane, and a uniform 32-step loop folds those words into a
+; total.  The correctness argument is BVRT's lockstep execution: one STORE
+; instruction writes all 32 slots before the next instruction's LOADs read
+; them.  BAR is emitted as intent but is a no-op in BVRT.  ATOMIC_ADD is
+; absent from bradc's opcode table (and integer-only in BVRT), so it cannot
+; reduce float bit patterns.  All 32 scratch slots are overwritten on every
+; launch, so no stale partial can leak in.
+; scratch = outbase + count*step (128 bytes past the single output word).
 .kernel dot
-    MOV S23, S16
-    MOV S24, S17
-    MOV S25, S19
-    ADDi S26, S0, 0
+    MOV S40, S1         ; S1 = per-lane thread id seeded by bvrt_launch
+    MOV S43, S21
+    MOV S41, S19
+    MOV S42, S20
+    MOV S44, S16
+    MOV S45, S17
+    MOV S46, S18
+    ; small integer constants: bradc's ADDi is a float add, so build these
+    ; from the integer `one` argument with integer ops / CLZ.
+    CLZ S50, S43        ; 31 (leading zeros of integer 1)
+    IADD S51, S50, S43  ; 32
+    IADD S52, S43, S43  ; 2
+    SHL S53, S43, S52   ; 4 (byte stride)
+    IMUL S54, S41, S42  ; count*step
+    IADD S54, S46, S54  ; scratch base
+    IADD S76, S41, S50  ; count+31
+    IDIV S76, S76, S51  ; ceil(count/32) warp iterations
+    MOV S55, S76
+    MOV S56, S0         ; uniform base index = 0
+    MOV S65, S0         ; per-lane partial sum = 0
 dloop:
-    LOAD S1, S23, 0
-    LOAD S2, S24, 0
-    MAD S26, S1, S2
-    IADD S23, S23, S20
-    IADD S24, S24, S20
-    ISUB S25, S25, S21
-    CMP P0, S25, S0
-    BR_COND@P0 ddone
+    IADD S57, S56, S40  ; idx = base + lane
+    ; unsigned(idx) < unsigned(count) -> P2.  bradc only emits CMP EQ
+    ; (FLAGS=0), so derive the borrow bit arithmetically:
+    ;   borrow = ((~a & b) | (~(a^b) & (a-b))) >> 31
+    ISUB S60, S57, S41
+    NOT S61, S57
+    AND S61, S61, S41
+    XOR S62, S57, S41
+    NOT S62, S62
+    AND S62, S62, S60
+    OR S61, S61, S62
+    SHR S61, S61, S50
+    CMP P0, S61, S0     ; P0 = (no borrow) = invalid lane
+    SEL S64, S0, S43, P0
+    CMP P2, S64, S43    ; P2 = valid lane (idx < count)
+    IMUL S58, S57, S53
+    IADD S59, S44, S58  ; x + idx*4
+    IADD S63, S45, S58  ; y + idx*4
+    LOAD@P2 S66, S59, 0
+    LOAD@P2 S67, S63, 0
+    MAD@P2 S65, S66, S67
+    IADD S56, S56, S51  ; base += 32
+    ISUB S55, S55, S21
+    CMP P1, S55, S0
+    BR_COND@P1 ddone
     BR dloop
 ddone:
-    STORE S18, S26, 0
+    ; stage this lane's partial at a distinct address
+    IMUL S68, S40, S53
+    IADD S68, S54, S68
+    STORE S68, S65, 0
+    BAR
+    ; cross-lane reduction: every lane folds the same 32 words, so every
+    ; lane ends with the identical total; lane 0 publishes it.
+    MOV S70, S0
+    MOV S71, S0
+    MOV S55, S51
+redloop:
+    IADD S68, S54, S71
+    LOAD S72, S68, 0
+    ADD S70, S72, S70
+    IADD S71, S71, S53
+    ISUB S55, S55, S21
+    CMP P1, S55, S0
+    BR_COND@P1 reddone
+    BR redloop
+reddone:
+    CMP P3, S40, S0
+    STORE@P3 S46, S70, 0
     EXIT
 .end
