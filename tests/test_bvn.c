@@ -82,6 +82,43 @@ static int run_case(struct bvn_context *c, size_t n)
     return bad;
 }
 
+/* Zero-length work is success, a null context is a bad argument.  These are
+ * contract edges, shared byte-for-byte with the public BVLibs repo. */
+static int test_edges(struct bvn_context *c)
+{
+    float x[2] = { -1.0f, 2.0f }, out[2] = { 0.0f, 0.0f };
+    int bad = 0;
+    if (bvn_relu(c, x, out, 0) != 0) {
+        printf("FAIL relu n=0\n");
+        bad++;
+    }
+    if (bvn_affine(c, 1.0f, 0.0f, x, out, 0) != 0) {
+        printf("FAIL affine n=0\n");
+        bad++;
+    }
+    if (bvn_softmax(c, x, out, 0) != 0) {
+        printf("FAIL softmax n=0\n");
+        bad++;
+    }
+    if (bvn_gelu(c, x, out, 0) != 0) {
+        printf("FAIL gelu n=0\n");
+        bad++;
+    }
+    if (bvn_silu(c, x, out, 0) != 0) {
+        printf("FAIL silu n=0\n");
+        bad++;
+    }
+    if (bvn_relu(NULL, x, out, 2) != -1) {
+        printf("FAIL relu NULL\n");
+        bad++;
+    }
+    if (bvn_softmax(NULL, x, out, 2) != -1) {
+        printf("FAIL softmax NULL\n");
+        bad++;
+    }
+    return bad;
+}
+
 int main(void)
 {
     const size_t sizes[] = { 1, 7, 64, 100 };
@@ -93,7 +130,7 @@ int main(void)
         return 1;
     }
 
-    int bad = 0;
+    int bad = test_edges(c);
     for (size_t i = 0; i < ncases; i++)
         bad += run_case(c, sizes[i]);
 

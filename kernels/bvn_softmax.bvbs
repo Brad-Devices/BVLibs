@@ -1,50 +1,163 @@
 ; bvn_softmax — out[i] = exp(x[i]-max) / sum(exp(x[j]-max))
 ; Stable softmax: subtract the max before exponentiating.
 ; args: S16=xbase S17=outbase S18=count S19=step(4) S20=one(1) S21=log2e
+;
+; Lane-partitioned rewrite.  BVRT has one warp PC, so all three passes are
+; warp-uniform loops and per-lane work is gated by predicate P2.  Lane l
+; owns indices l, l+32, ...; iterations = ceil(count/32), so the tail is
+; handled by the same unsigned idx<count predicate in every pass.
+;
+; VREDUCE folds 16 vector lanes *within one warp lane*, not across the
+; 32 warp lanes, so cross-lane max and sum use staged SPMP words:
+; scratch + 4*lane holds each lane's partial (128 bytes).  BVRT executes
+; each instruction across all 32 lanes before advancing the shared PC, so
+; the uniform STORE writes every slot before a later LOAD reads any of
+; them; BAR is emitted as intent but is a no-op in BVRT.  ATOMIC_ADD is
+; not assemblable from bradc.  Both passes overwrite all 32 slots, so
+; scratch persistence across launches cannot leak stale values.
+; scratch = outbase + count*step, clear of the n-wide output.
 .kernel softmax
-    MOV S22, S16
-    MOV S23, S17
-    MOV S24, S18
-    LOAD S25, S22, 0
-    MOV S26, S16
-    MOV S27, S18
+    MOV S40, S1         ; S1 = per-lane thread id seeded by bvrt_launch
+    MOV S43, S20
+    MOV S41, S18
+    MOV S42, S19
+    MOV S44, S21
+    MOV S45, S16
+    MOV S46, S17
+    ; integer constants (ADDi is a float add, so derive from `one`)
+    CLZ S50, S43        ; 31
+    IADD S51, S50, S43  ; 32
+    IADD S52, S43, S43  ; 2
+    SHL S53, S43, S52   ; 4
+    IMUL S54, S41, S42  ; count*step
+    IADD S54, S46, S54  ; scratch base
+    IADD S76, S41, S50  ; count+31
+    IDIV S76, S76, S51  ; ceil(count/32)
+    ; ---- pass 1: per-lane max over this lane's elements ----
+    RCP S65, S0         ; +inf
+    NEG S65, S65        ; -inf identity
+    MOV S55, S76
+    MOV S56, S0
 smaxloop:
-    LOAD S1, S26, 0
-    MAX S25, S1, S25
-    IADD S26, S26, S19
-    ISUB S27, S27, S20
-    CMP P0, S27, S0
-    BR_COND@P0 smaxdone
+    IADD S57, S56, S40
+    ; unsigned(idx) < unsigned(count): borrow = ((~a&b)|(~(a^b)&(a-b)))>>31
+    ISUB S60, S57, S41
+    NOT S61, S57
+    AND S61, S61, S41
+    XOR S62, S57, S41
+    NOT S62, S62
+    AND S62, S62, S60
+    OR S61, S61, S62
+    SHR S61, S61, S50
+    CMP P0, S61, S0
+    SEL S64, S0, S43, P0
+    CMP P2, S64, S43
+    IMUL S58, S57, S53
+    IADD S59, S45, S58
+    LOAD@P2 S66, S59, 0
+    MAX@P2 S65, S66, S65
+    IADD S56, S56, S51
+    ISUB S55, S55, S43
+    CMP P1, S55, S0
+    BR_COND@P1 smaxdone
     BR smaxloop
 smaxdone:
-    ADDi S26, S0, 0
-    MOV S22, S16
-    MOV S27, S18
+    IMUL S68, S40, S53
+    IADD S68, S54, S68
+    STORE S68, S65, 0
+    BAR
+    ; cross-lane max: fold the 32 staged partial maxes
+    RCP S69, S0
+    NEG S69, S69
+    MOV S55, S51
+    MOV S71, S0
+smaxred:
+    IADD S68, S54, S71
+    LOAD S72, S68, 0
+    MAX S69, S72, S69
+    IADD S71, S71, S53
+    ISUB S55, S55, S43
+    CMP P1, S55, S0
+    BR_COND@P1 smaxreddone
+    BR smaxred
+smaxreddone:
+    ; ---- pass 2: exp(x-global_max) staged to output, per-lane sum ----
+    MOV S55, S76
+    MOV S56, S0
+    MOV S73, S0
+    ; S69 now holds the warp-wide max; subtract it before EXP2 (stable).
 ssumloop:
-    LOAD S1, S22, 0
-    SUB S2, S1, S25
-    MUL S2, S2, S21
-    EXP2 S3, S2
-    ADD S26, S26, S3
-    STORE S23, S3, 0
-    IADD S22, S22, S19
-    IADD S23, S23, S19
-    ISUB S27, S27, S20
-    CMP P0, S27, S0
-    BR_COND@P0 ssumdone
+    IADD S57, S56, S40
+    ISUB S60, S57, S41
+    NOT S61, S57
+    AND S61, S61, S41
+    XOR S62, S57, S41
+    NOT S62, S62
+    AND S62, S62, S60
+    OR S61, S61, S62
+    SHR S61, S61, S50
+    CMP P0, S61, S0
+    SEL S64, S0, S43, P0
+    CMP P2, S64, S43
+    IMUL S58, S57, S53
+    IADD S59, S45, S58
+    IADD S63, S46, S58
+    LOAD@P2 S66, S59, 0
+    SUB S75, S66, S69
+    MUL S75, S75, S44
+    EXP2 S75, S75
+    STORE@P2 S63, S75, 0
+    ADD@P2 S73, S75, S73
+    IADD S56, S56, S51
+    ISUB S55, S55, S43
+    CMP P1, S55, S0
+    BR_COND@P1 ssumdone
     BR ssumloop
 ssumdone:
-    RCP S21, S26
-    MOV S23, S17
-    MOV S27, S18
+    IMUL S68, S40, S53
+    IADD S68, S54, S68
+    STORE S68, S73, 0
+    BAR
+    ; cross-lane sum: fold the 32 staged partial sums
+    MOV S73, S0
+    MOV S55, S51
+    MOV S71, S0
+ssumred:
+    IADD S68, S54, S71
+    LOAD S72, S68, 0
+    ADD S73, S72, S73
+    IADD S71, S71, S53
+    ISUB S55, S55, S43
+    CMP P1, S55, S0
+    BR_COND@P1 ssumreddone
+    BR ssumred
+ssumreddone:
+    RCP S74, S73         ; 1 / warp-wide sum
+    ; ---- pass 3: divide the stored exponentials by that sum ----
+    MOV S55, S76
+    MOV S56, S0
 sdivloop:
-    LOAD S1, S23, 0
-    MUL S2, S1, S21
-    STORE S23, S2, 0
-    IADD S23, S23, S19
-    ISUB S27, S27, S20
-    CMP P0, S27, S0
-    BR_COND@P0 sdivdone
+    IADD S57, S56, S40
+    ISUB S60, S57, S41
+    NOT S61, S57
+    AND S61, S61, S41
+    XOR S62, S57, S41
+    NOT S62, S62
+    AND S62, S62, S60
+    OR S61, S61, S62
+    SHR S61, S61, S50
+    CMP P0, S61, S0
+    SEL S64, S0, S43, P0
+    CMP P2, S64, S43
+    IMUL S58, S57, S53
+    IADD S63, S46, S58
+    LOAD@P2 S66, S63, 0
+    MUL@P2 S66, S66, S74
+    STORE@P2 S63, S66, 0
+    IADD S56, S56, S51
+    ISUB S55, S55, S43
+    CMP P1, S55, S0
+    BR_COND@P1 sdivdone
     BR sdivloop
 sdivdone:
     EXIT

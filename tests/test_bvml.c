@@ -114,6 +114,36 @@ static int gemm_case(struct bvml_context *c, size_t M, size_t N, size_t K)
     return bad;
 }
 
+/* Zero-length work is success, a null context is a bad argument.  These are
+ * contract edges, shared byte-for-byte with the public BVLibs repo. */
+static int test_edges(struct bvml_context *c)
+{
+    float x[2] = { 1.0f, 2.0f }, y[2] = { 3.0f, 4.0f }, out[2] = { 0.0f, 0.0f };
+    int bad = 0;
+    if (bvml_saxpy(c, 1.0f, x, y, out, 0) != 0) {
+        printf("FAIL saxpy n=0\n");
+        bad++;
+    }
+    float d = 1.0f;
+    if (bvml_dot(c, x, y, &d, 0) != 0 || d != 0.0f) {
+        printf("FAIL dot n=0\n");
+        bad++;
+    }
+    if (bvml_gemm(c, 1.0f, x, y, 0.0f, out, 0, 2, 2) != 0) {
+        printf("FAIL gemm M=0\n");
+        bad++;
+    }
+    if (bvml_saxpy(NULL, 1.0f, x, y, out, 2) != -1) {
+        printf("FAIL saxpy NULL\n");
+        bad++;
+    }
+    if (bvml_dot(NULL, x, y, &d, 2) != -1) {
+        printf("FAIL dot NULL\n");
+        bad++;
+    }
+    return bad;
+}
+
 int main(void)
 {
     const size_t sizes[] = { 1, 7, 64, 100 };
@@ -130,7 +160,7 @@ int main(void)
         return 1;
     }
 
-    int bad = 0;
+    int bad = test_edges(c);
     for (size_t i = 0; i < ncases; i++)
         bad += run_case(c, sizes[i]);
     for (size_t i = 0; i < ngemm; i++)
